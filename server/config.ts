@@ -4,7 +4,7 @@ dotenv.config();
 
 export function getServerConfig() {
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
-  const groqModel = (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim();
+  const groqModel = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
   const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
   const supabaseSecretKey = (
     process.env.SUPABASE_SECRET_KEY ||
