@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Clock,
-  Database,
   FileText,
   History,
   Loader2,
