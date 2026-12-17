@@ -1,0 +1,373 @@
+import type {
+  AnalyticsData,
+  AppStatus,
+  ChatMessage,
+  DraftPostmortem,
+  ExtractedIncidentInput,
+  HybridCandidate,
+  Incident,
+  Outcome,
+  Runbook,
+  Severity,
+  TimelineEntry,
+  TriageResult,
+} from '../shared/types';
+
+const STORAGE_KEY_GROQ = 'ira_groq_api_key';
+const STORAGE_KEY_MODEL = 'ira_groq_model';
+
+export function getStoredGroqKey(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEY_GROQ) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredGroqKey(key: string): void {
+  try {
+    if (key.trim()) {
+      localStorage.setItem(STORAGE_KEY_GROQ, key.trim());
+    } else {
+      localStorage.removeItem(STORAGE_KEY_GROQ);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getStoredGroqModel(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEY_MODEL) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredGroqModel(model: string): void {
+  try {
+    if (model.trim()) {
+      localStorage.setItem(STORAGE_KEY_MODEL, model.trim());
+    } else {
+      localStorage.removeItem(STORAGE_KEY_MODEL);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function maskApiKey(key: string | null | undefined): string {
+  if (!key || !key.trim()) return 'Not configured';
+  const trimmed = key.trim();
+  if (trimmed.length <= 4) return '••••';
+  return `••••${trimmed.slice(-4)}`;
+}
+
+function buildHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+  const key = getStoredGroqKey();
+  const model = getStoredGroqModel();
+  if (key) headers['x-groq-key'] = key;
+  if (model) headers['x-groq-model'] = model;
+  return headers;
+}
+
+async function handleJsonResponse<T>(res: Response): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export async function fetchAppStatus(): Promise<AppStatus> {
+  const res = await fetch('/api/status');
+  return handleJsonResponse<AppStatus>(res);
+}
+
+export async function testSupabaseConnection(): Promise<{ ok: boolean; mode: string; message: string }> {
+  const res = await fetch('/api/test/supabase', { method: 'POST' });
+  return handleJsonResponse(res);
+}
+
+export async function testGroqConnection(): Promise<{ ok: boolean; model: string; message: string }> {
+  const res = await fetch('/api/test/groq', {
+    method: 'POST',
+    headers: buildHeaders(),
+  });
+  return handleJsonResponse(res);
+}
+
+export async function streamTriage(params: {
+  incidentText: string;
+  severity: Severity;
+  onStatus: (phase: string, message: string) => void;
+}): Promise<{
+  triage: TriageResult;
+  candidates: HybridCandidate[];
+  truncated: boolean;
+  originalLength: number;
+  keptLength: number;
+}> {
+  const res = await fetch('/api/triage', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({
+      incidentText: params.incidentText,
+      severity: params.severity,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Triage failed (${res.status})`);
+  }
+
+  if (!res.body) {
+    throw new Error('Empty response stream from server.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: {
+    triage: TriageResult;
+    candidates: HybridCandidate[];
+    truncated: boolean;
+    originalLength: number;
+    keptLength: number;
+  } | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+
+    for (const chunk of chunks) {
+      const lines = chunk.split('\n');
+      let eventType = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataStr += line.slice(5).trim();
+        }
+      }
+      if (!dataStr) continue;
+      const payload = JSON.parse(dataStr);
+
+      if (eventType === 'status') {
+        params.onStatus(payload.phase, payload.message);
+      } else if (eventType === 'result') {
+        finalResult = payload;
+      } else if (eventType === 'error') {
+        throw new Error(payload.message || 'Triage error');
+      }
+    }
+  }
+
+  if (!finalResult) {
+    throw new Error('Triage stream closed without a result.');
+  }
+  return finalResult;
+}
+
+export async function streamChat(params: {
+  messages: ChatMessage[];
+  incidentText: string;
+  triage: TriageResult | null;
+  sessionId: string | null;
+  onStatus?: (message: string) => void;
+  onDelta: (delta: string) => void;
+  onDone: (sessionId: string, message: ChatMessage) => void;
+}): Promise<void> {
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({
+      messages: params.messages,
+      incidentText: params.incidentText,
+      triage: params.triage,
+      sessionId: params.sessionId,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `Chat failed (${res.status})`);
+  }
+
+  if (!res.body) throw new Error('Empty chat stream.');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() || '';
+
+    for (const chunk of chunks) {
+      const lines = chunk.split('\n');
+      let eventType = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) eventType = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+      }
+      if (!dataStr) continue;
+      const payload = JSON.parse(dataStr);
+
+      if (eventType === 'status') {
+        params.onStatus?.(payload.message);
+      } else if (eventType === 'delta') {
+        params.onDelta(payload.content || '');
+      } else if (eventType === 'done') {
+        params.onDone(payload.sessionId, payload.message);
+      } else if (eventType === 'error') {
+        throw new Error(payload.message || 'Chat stream error');
+      }
+    }
+  }
+}
+
+export async function extractPostmortem(rawText: string): Promise<{
+  extracted: ExtractedIncidentInput;
+  truncated: boolean;
+}> {
+  const res = await fetch('/api/postmortem/extract', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({ rawText }),
+  });
+  return handleJsonResponse(res);
+}
+
+export async function generateDraftPostmortem(params: {
+  incidentText: string;
+  severity: Severity;
+  triage: TriageResult | null;
+}): Promise<{ draft: DraftPostmortem; truncated: boolean }> {
+  const res = await fetch('/api/postmortem/draft', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(params),
+  });
+  return handleJsonResponse(res);
+}
+
+export async function fetchIncidents(): Promise<Incident[]> {
+  const res = await fetch('/api/incidents');
+  const data = await handleJsonResponse<{ incidents: Incident[] }>(res);
+  return data.incidents;
+}
+
+export async function createIncident(input: ExtractedIncidentInput): Promise<Incident> {
+  const res = await fetch('/api/incidents', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleJsonResponse<{ incident: Incident }>(res);
+  return data.incident;
+}
+
+export async function updateIncident(id: string, patch: Partial<ExtractedIncidentInput>): Promise<Incident> {
+  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: buildHeaders(),
+    body: JSON.stringify(patch),
+  });
+  const data = await handleJsonResponse<{ incident: Incident }>(res);
+  return data.incident;
+}
+
+export async function deleteIncident(id: string): Promise<void> {
+  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  await handleJsonResponse(res);
+}
+
+export async function fetchRunbooks(): Promise<Runbook[]> {
+  const res = await fetch('/api/runbooks');
+  const data = await handleJsonResponse<{ runbooks: Runbook[] }>(res);
+  return data.runbooks;
+}
+
+export async function createRunbook(input: { name: string; steps: string[] }): Promise<Runbook> {
+  const res = await fetch('/api/runbooks', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleJsonResponse<{ runbook: Runbook }>(res);
+  return data.runbook;
+}
+
+export async function updateRunbook(id: string, patch: Partial<Runbook>): Promise<Runbook> {
+  const res = await fetch(`/api/runbooks/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: buildHeaders(),
+    body: JSON.stringify(patch),
+  });
+  const data = await handleJsonResponse<{ runbook: Runbook }>(res);
+  return data.runbook;
+}
+
+export async function recordOutcome(input: {
+  incident_id?: string | null;
+  suggestion_id: string;
+  worked: boolean;
+  notes: string;
+}): Promise<Outcome> {
+  const res = await fetch('/api/outcomes', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleJsonResponse<{ outcome: Outcome }>(res);
+  return data.outcome;
+}
+
+export async function fetchTimeline(incidentId?: string | null): Promise<TimelineEntry[]> {
+  const qs = incidentId ? `?incidentId=${encodeURIComponent(incidentId)}` : '';
+  const res = await fetch(`/api/timeline${qs}`);
+  const data = await handleJsonResponse<{ entries: TimelineEntry[] }>(res);
+  return data.entries;
+}
+
+export async function addTimelineEntry(input: {
+  incident_id?: string | null;
+  action: string;
+  actor: string;
+}): Promise<TimelineEntry> {
+  const res = await fetch('/api/timeline', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleJsonResponse<{ entry: TimelineEntry }>(res);
+  return data.entry;
+}
+
+export async function clearActiveTimeline(): Promise<void> {
+  const res = await fetch('/api/timeline/active', { method: 'DELETE' });
+  await handleJsonResponse(res);
+}
+
+export async function fetchAnalytics(): Promise<AnalyticsData> {
+  const res = await fetch('/api/analytics');
+  return handleJsonResponse<AnalyticsData>(res);
+}

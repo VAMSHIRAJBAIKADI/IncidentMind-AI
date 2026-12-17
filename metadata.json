@@ -1,0 +1,8 @@
+{
+  "name": "Incident Response Agent",
+  "description": "An AI-powered incident response agent with long-term memory of past incidents, root causes, and runbooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
