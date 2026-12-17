@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Incident, Severity } from '../shared/types';
+import { apiUrl } from '../lib/api';
 
 interface IncidentsViewProps {
   incidents: Incident[];
@@ -113,7 +114,7 @@ export function IncidentsView({
             Ingest Post-mortem
           </button>
           <a
-            href="/api/export?format=json"
+            href={apiUrl('/api/export?format=json')}
             download="incidents-export.json"
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#18181D] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#22222A] transition-colors whitespace-nowrap"
           >
@@ -121,7 +122,7 @@ export function IncidentsView({
             <span>JSON</span>
           </a>
           <a
-            href="/api/export?format=csv"
+            href={apiUrl('/api/export?format=csv')}
             download="incidents-export.csv"
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#18181D] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#22222A] transition-colors whitespace-nowrap"
           >

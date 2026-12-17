@@ -3,7 +3,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { apiRouter } from './server/routes.ts';
+import { createApiApp } from './server/app.ts';
 
 dotenv.config();
 
@@ -14,11 +14,7 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
-
-  app.use('/api', apiRouter);
+  const app = createApiApp();
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');

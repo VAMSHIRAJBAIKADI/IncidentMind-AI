@@ -128,3 +128,7 @@ export const RunbookCreateSchema = z.object({
   success_rate: z.coerce.number().min(0).max(100).default(100),
   times_used: z.coerce.number().int().min(0).default(0),
 });
+
+export const RunbookUpdateSchema = RunbookCreateSchema.partial().extend({
+  last_used: z.string().nullable().optional(),
+});

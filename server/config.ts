@@ -5,9 +5,18 @@ dotenv.config();
 export function getServerConfig() {
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
   const groqModel = (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim();
-  const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
-  const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || '').trim();
-  const supabasePublishableKey = (process.env.SUPABASE_PUBLISHABLE_KEY || '').trim();
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const supabaseSecretKey = (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  const supabasePublishableKey = (
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
   const hindsightBaseUrl = (process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.ai').trim() || 'https://api.hindsight.ai';
   const hindsightApiKey = (process.env.HINDSIGHT_API_KEY || '').trim();
   const hindsightBankId = (process.env.HINDSIGHT_BANK_ID || '').trim();

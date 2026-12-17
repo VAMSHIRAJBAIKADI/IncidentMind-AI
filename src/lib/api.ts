@@ -19,6 +19,12 @@ import type {
 
 const STORAGE_KEY_GROQ = 'ira_groq_api_key';
 const STORAGE_KEY_MODEL = 'ira_groq_model';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${normalized}`;
+}
 
 export function getStoredGroqKey(): string {
   try {
@@ -87,18 +93,61 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventType: string, payload: Record<string, unknown>) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const processChunks = (chunks: string[]) => {
+    for (const chunk of chunks) {
+      if (!chunk.trim()) continue;
+      const lines = chunk.split(/\r?\n/);
+      let eventType = 'message';
+      let dataStr = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataStr += line.slice(5).trim();
+        }
+      }
+      if (!dataStr) continue;
+      const payload = JSON.parse(dataStr) as Record<string, unknown>;
+      onEvent(eventType, payload);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processChunks(buffer.split(/\r?\n\r?\n/));
+      }
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split(/\r?\n\r?\n/);
+    buffer = chunks.pop() || '';
+    processChunks(chunks);
+  }
+}
+
 export async function fetchAppStatus(): Promise<AppStatus> {
-  const res = await fetch('/api/status');
+  const res = await fetch(apiUrl('/api/status'));
   return handleJsonResponse<AppStatus>(res);
 }
 
 export async function testSupabaseConnection(): Promise<{ ok: boolean; mode: string; message: string }> {
-  const res = await fetch('/api/test/supabase', { method: 'POST' });
+  const res = await fetch(apiUrl('/api/test/supabase'), { method: 'POST' });
   return handleJsonResponse(res);
 }
 
 export async function testGroqConnection(): Promise<{ ok: boolean; model: string; message: string }> {
-  const res = await fetch('/api/test/groq', {
+  const res = await fetch(apiUrl('/api/test/groq'), {
     method: 'POST',
     headers: buildHeaders(),
   });
@@ -116,7 +165,7 @@ export async function testHindsightConnection(): Promise<{
   latencyMs: number;
   message: string;
 }> {
-  const res = await fetch('/api/test/hindsight', { method: 'POST' });
+  const res = await fetch(apiUrl('/api/test/hindsight'), { method: 'POST' });
   return handleJsonResponse(res);
 }
 
@@ -124,7 +173,7 @@ export async function reflectHindsight(params: {
   query: string;
   context?: string;
 }): Promise<HindsightReflectResponse> {
-  const res = await fetch('/api/hindsight/reflect', {
+  const res = await fetch(apiUrl('/api/hindsight/reflect'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(params),
@@ -151,7 +200,7 @@ export async function retainHindsightMemory(input: {
     postmortem_lessons: string;
   };
 }): Promise<HindsightRetainResponse> {
-  const res = await fetch('/api/hindsight/retain', {
+  const res = await fetch(apiUrl('/api/hindsight/retain'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
@@ -175,7 +224,7 @@ export async function streamTriage(params: {
   originalLength: number;
   keptLength: number;
 }> {
-  const res = await fetch('/api/triage', {
+  const res = await fetch(apiUrl('/api/triage'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({
@@ -193,9 +242,6 @@ export async function streamTriage(params: {
     throw new Error('Empty response stream from server.');
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
   let finalResult: {
     triage: TriageResult;
     candidates: HybridCandidate[];
@@ -205,37 +251,15 @@ export async function streamTriage(params: {
     keptLength: number;
   } | null = null;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const chunks = buffer.split('\n\n');
-    buffer = chunks.pop() || '';
-
-    for (const chunk of chunks) {
-      const lines = chunk.split('\n');
-      let eventType = 'message';
-      let dataStr = '';
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataStr += line.slice(5).trim();
-        }
-      }
-      if (!dataStr) continue;
-      const payload = JSON.parse(dataStr);
-
-      if (eventType === 'status') {
-        params.onStatus(payload.phase, payload.message);
-      } else if (eventType === 'result') {
-        finalResult = payload;
-      } else if (eventType === 'error') {
-        throw new Error(payload.message || 'Triage error');
-      }
+  await consumeSseStream(res.body, (eventType, payload) => {
+    if (eventType === 'status') {
+      params.onStatus(String(payload.phase || ''), String(payload.message || ''));
+    } else if (eventType === 'result') {
+      finalResult = payload as unknown as NonNullable<typeof finalResult>;
+    } else if (eventType === 'error') {
+      throw new Error(String(payload.message || 'Triage error'));
     }
-  }
+  });
 
   if (!finalResult) {
     throw new Error('Triage stream closed without a result.');
@@ -252,7 +276,7 @@ export async function streamChat(params: {
   onDelta: (delta: string) => void;
   onDone: (sessionId: string, message: ChatMessage) => void;
 }): Promise<void> {
-  const res = await fetch('/api/chat/stream', {
+  const res = await fetch(apiUrl('/api/chat/stream'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({
@@ -270,47 +294,24 @@ export async function streamChat(params: {
 
   if (!res.body) throw new Error('Empty chat stream.');
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const chunks = buffer.split('\n\n');
-    buffer = chunks.pop() || '';
-
-    for (const chunk of chunks) {
-      const lines = chunk.split('\n');
-      let eventType = 'message';
-      let dataStr = '';
-      for (const line of lines) {
-        if (line.startsWith('event:')) eventType = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      const payload = JSON.parse(dataStr);
-
-      if (eventType === 'status') {
-        params.onStatus?.(payload.message);
-      } else if (eventType === 'delta') {
-        params.onDelta(payload.content || '');
-      } else if (eventType === 'done') {
-        params.onDone(payload.sessionId, payload.message);
-      } else if (eventType === 'error') {
-        throw new Error(payload.message || 'Chat stream error');
-      }
+  await consumeSseStream(res.body, (eventType, payload) => {
+    if (eventType === 'status') {
+      params.onStatus?.(String(payload.message || ''));
+    } else if (eventType === 'delta') {
+      params.onDelta(String(payload.content || ''));
+    } else if (eventType === 'done') {
+      params.onDone(String(payload.sessionId || ''), payload.message as ChatMessage);
+    } else if (eventType === 'error') {
+      throw new Error(String(payload.message || 'Chat stream error'));
     }
-  }
+  });
 }
 
 export async function extractPostmortem(rawText: string): Promise<{
   extracted: ExtractedIncidentInput;
   truncated: boolean;
 }> {
-  const res = await fetch('/api/postmortem/extract', {
+  const res = await fetch(apiUrl('/api/postmortem/extract'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({ rawText }),
@@ -323,7 +324,7 @@ export async function generateDraftPostmortem(params: {
   severity: Severity;
   triage: TriageResult | null;
 }): Promise<{ draft: DraftPostmortem; truncated: boolean }> {
-  const res = await fetch('/api/postmortem/draft', {
+  const res = await fetch(apiUrl('/api/postmortem/draft'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(params),
@@ -332,13 +333,13 @@ export async function generateDraftPostmortem(params: {
 }
 
 export async function fetchIncidents(): Promise<Incident[]> {
-  const res = await fetch('/api/incidents');
+  const res = await fetch(apiUrl('/api/incidents'));
   const data = await handleJsonResponse<{ incidents: Incident[] }>(res);
   return data.incidents;
 }
 
 export async function createIncident(input: ExtractedIncidentInput): Promise<Incident> {
-  const res = await fetch('/api/incidents', {
+  const res = await fetch(apiUrl('/api/incidents'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
@@ -348,7 +349,7 @@ export async function createIncident(input: ExtractedIncidentInput): Promise<Inc
 }
 
 export async function updateIncident(id: string, patch: Partial<ExtractedIncidentInput>): Promise<Incident> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+  const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}`), {
     method: 'PATCH',
     headers: buildHeaders(),
     body: JSON.stringify(patch),
@@ -358,20 +359,20 @@ export async function updateIncident(id: string, patch: Partial<ExtractedInciden
 }
 
 export async function deleteIncident(id: string): Promise<void> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+  const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}`), {
     method: 'DELETE',
   });
   await handleJsonResponse(res);
 }
 
 export async function fetchRunbooks(): Promise<Runbook[]> {
-  const res = await fetch('/api/runbooks');
+  const res = await fetch(apiUrl('/api/runbooks'));
   const data = await handleJsonResponse<{ runbooks: Runbook[] }>(res);
   return data.runbooks;
 }
 
 export async function createRunbook(input: { name: string; steps: string[] }): Promise<Runbook> {
-  const res = await fetch('/api/runbooks', {
+  const res = await fetch(apiUrl('/api/runbooks'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
@@ -381,7 +382,7 @@ export async function createRunbook(input: { name: string; steps: string[] }): P
 }
 
 export async function updateRunbook(id: string, patch: Partial<Runbook>): Promise<Runbook> {
-  const res = await fetch(`/api/runbooks/${encodeURIComponent(id)}`, {
+  const res = await fetch(apiUrl(`/api/runbooks/${encodeURIComponent(id)}`), {
     method: 'PATCH',
     headers: buildHeaders(),
     body: JSON.stringify(patch),
@@ -391,7 +392,7 @@ export async function updateRunbook(id: string, patch: Partial<Runbook>): Promis
 }
 
 export async function fetchOutcomes(): Promise<Outcome[]> {
-  const res = await fetch('/api/outcomes');
+  const res = await fetch(apiUrl('/api/outcomes'));
   const data = await handleJsonResponse<{ outcomes: Outcome[] }>(res);
   return data.outcomes;
 }
@@ -416,7 +417,7 @@ export async function recordOutcome(input: {
     postmortem_lessons: string;
   };
 }): Promise<{ outcome: Outcome; hindsightRetention?: HindsightRetainResponse }> {
-  const res = await fetch('/api/outcomes', {
+  const res = await fetch(apiUrl('/api/outcomes'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
@@ -426,7 +427,7 @@ export async function recordOutcome(input: {
 
 export async function fetchTimeline(incidentId?: string | null): Promise<TimelineEntry[]> {
   const qs = incidentId ? `?incidentId=${encodeURIComponent(incidentId)}` : '';
-  const res = await fetch(`/api/timeline${qs}`);
+  const res = await fetch(apiUrl(`/api/timeline${qs}`));
   const data = await handleJsonResponse<{ entries: TimelineEntry[] }>(res);
   return data.entries;
 }
@@ -436,7 +437,7 @@ export async function addTimelineEntry(input: {
   action: string;
   actor: string;
 }): Promise<TimelineEntry> {
-  const res = await fetch('/api/timeline', {
+  const res = await fetch(apiUrl('/api/timeline'), {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
@@ -446,11 +447,11 @@ export async function addTimelineEntry(input: {
 }
 
 export async function clearActiveTimeline(): Promise<void> {
-  const res = await fetch('/api/timeline/active', { method: 'DELETE' });
+  const res = await fetch(apiUrl('/api/timeline/active'), { method: 'DELETE' });
   await handleJsonResponse(res);
 }
 
 export async function fetchAnalytics(): Promise<AnalyticsData> {
-  const res = await fetch('/api/analytics');
+  const res = await fetch(apiUrl('/api/analytics'));
   return handleJsonResponse<AnalyticsData>(res);
 }

@@ -40,6 +40,7 @@ import {
   HindsightRetainSchema,
   OutcomeCreateSchema,
   RunbookCreateSchema,
+  RunbookUpdateSchema,
   SeveritySchema,
   TimelineCreateSchema,
 } from '../src/shared/schemas.ts';
@@ -48,7 +49,17 @@ import type { ChatMessage, HindsightRetainResponse, Severity, TriageResult } fro
 export const apiRouter = Router();
 
 function sendSse(res: Response, event: string, data: unknown) {
-  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  if (!res.writableEnded) {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+}
+
+function initSseHeaders(res: Response) {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
 }
 
 function escapeCsvCell(value: unknown): string {
@@ -186,9 +197,7 @@ apiRouter.post('/triage', async (req: Request, res: Response) => {
     return;
   }
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
+  initSseHeaders(res);
 
   try {
     const trunc = truncateLogInput(rawText);
@@ -270,9 +279,7 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
     return;
   }
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
+  initSseHeaders(res);
 
   try {
     const trunc = truncateLogInput(incidentText, 6000);
@@ -544,8 +551,13 @@ apiRouter.post('/runbooks', async (req: Request, res: Response) => {
 });
 
 apiRouter.patch('/runbooks/:id', async (req: Request, res: Response) => {
+  const parsed = RunbookUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Invalid runbook update: ${parsed.error.issues[0]?.message}` });
+    return;
+  }
   try {
-    const runbook = await updateRunbook(req.params.id, req.body);
+    const runbook = await updateRunbook(req.params.id, parsed.data);
     res.json({ runbook });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update runbook.' });
