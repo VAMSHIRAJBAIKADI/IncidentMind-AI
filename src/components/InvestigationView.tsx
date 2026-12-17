@@ -4,6 +4,7 @@ import {
   ArrowRight,
   BookOpen,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   ClipboardCopy,
@@ -26,10 +27,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AppStatus,
   ChatMessage,
   DraftPostmortem,
   ExtractedIncidentInput,
   FixStep,
+  HindsightRecallSummary,
+  HindsightReflectResponse,
+  HindsightRetainResponse,
   HybridCandidate,
   Incident,
   Runbook,
@@ -42,6 +47,8 @@ import {
   clearActiveTimeline,
   generateDraftPostmortem,
   recordOutcome,
+  reflectHindsight,
+  retainHindsightMemory,
   streamChat,
   streamTriage,
 } from '../lib/api';
@@ -60,6 +67,7 @@ Log snippet:
 2026-12-16T23:31:01Z WARN  pgbouncer: pooler_db cl_waiting=138 sv_active=40 maxwait=5.12s`;
 
 interface InvestigationViewProps {
+  status: AppStatus | null;
   incidentText: string;
   setIncidentText: (val: string) => void;
   severity: Severity;
@@ -70,8 +78,12 @@ interface InvestigationViewProps {
   setTriage: (val: TriageResult | null) => void;
   candidates: HybridCandidate[];
   setCandidates: (val: HybridCandidate[]) => void;
+  hindsightRecall: HindsightRecallSummary | null;
+  setHindsightRecall: (val: HindsightRecallSummary | null) => void;
   timelineEntries: TimelineEntry[];
   onRefreshTimeline: () => Promise<void>;
+  onRefreshStatus: () => Promise<void>;
+  onOpenSettings: () => void;
   runbooks: Runbook[];
   activeStage: IncidentStage;
   setActiveStage: (stage: IncidentStage) => void;
@@ -121,6 +133,7 @@ const SUGGESTED_CHAT_PROMPTS = [
 ];
 
 export function InvestigationView({
+  status,
   incidentText,
   setIncidentText,
   severity,
@@ -131,8 +144,12 @@ export function InvestigationView({
   setTriage,
   candidates,
   setCandidates,
+  hindsightRecall,
+  setHindsightRecall,
   timelineEntries,
   onRefreshTimeline,
+  onRefreshStatus,
+  onOpenSettings,
   runbooks,
   activeStage,
   setActiveStage,
@@ -155,11 +172,17 @@ export function InvestigationView({
   const [confirmedRiskSteps, setConfirmedRiskSteps] = useState<Record<number, boolean>>({});
   const [composerOpen, setComposerOpen] = useState(!triage);
 
-  // Learning loop state
+  // Learning loop & Hindsight retention state
   const [feedbackVote, setFeedbackVote] = useState<boolean | null>(null);
   const [feedbackNotes, setFeedbackNotes] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const [retainingHindsight, setRetainingHindsight] = useState(false);
   const [feedbackSaved, setFeedbackSaved] = useState(false);
+  const [retainResult, setRetainResult] = useState<HindsightRetainResponse | null>(null);
+
+  // Hindsight Reflect state
+  const [reflectLoading, setReflectLoading] = useState(false);
+  const [reflectResult, setReflectResult] = useState<HindsightReflectResponse | null>(null);
 
   // Timeline state
   const [timelineAction, setTimelineAction] = useState('');
@@ -228,6 +251,9 @@ export function InvestigationView({
     setFeedbackVote(null);
     setFeedbackNotes('');
     setFeedbackSaved(false);
+    setRetainingHindsight(false);
+    setRetainResult(null);
+    setReflectResult(null);
 
     try {
       const result = await streamTriage({
@@ -244,9 +270,11 @@ export function InvestigationView({
 
       setTriage(result.triage);
       setCandidates(result.candidates);
+      setHindsightRecall(result.hindsightRecall ?? null);
       setAnalyzedSeverity(severityToUse);
       setActiveStage('Investigating');
       setComposerOpen(false);
+      await onRefreshStatus();
 
       if (result.truncated) {
         setTruncationNotice(
@@ -270,7 +298,7 @@ export function InvestigationView({
     }
   };
 
-  const handleAddTimeline = async (actionText?: string) => {
+  const handleAddTimeline = async (actionText?: string, silentToast = false) => {
     const action = (actionText ?? timelineAction).trim();
     if (!action) return;
     setAddingTimeline(true);
@@ -282,7 +310,9 @@ export function InvestigationView({
       });
       if (!actionText) setTimelineAction('');
       await onRefreshTimeline();
-      onToast('success', 'Logged to incident timeline.');
+      if (!silentToast) {
+        onToast('success', 'Logged to incident timeline.');
+      }
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to log timeline entry.');
     } finally {
@@ -297,18 +327,6 @@ export function InvestigationView({
       onToast('info', 'Active timeline cleared.');
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Failed to clear timeline.');
-    }
-  };
-
-  const handleToggleHumanVerified = async () => {
-    const next = !humanVerified;
-    setHumanVerified(next);
-    if (next) {
-      await handleAddTimeline(
-        `Human verification confirmed root cause (${analyzedSeverity}): ${
-          triage?.likely_root_cause.summary.slice(0, 100) || 'Active incident hypothesis'
-        }`
-      );
     }
   };
 
@@ -329,27 +347,221 @@ export function InvestigationView({
     }
   };
 
+  const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  const getLinkedIncidentUuid = (): string | null => {
+    const raw = triage?.similar_incidents[0]?.incident_id;
+    return raw && UUID_REGEX.test(raw) ? raw : null;
+  };
+
+  const getActiveSuggestionId = (): string => {
+    const raw = triage?.suggestion_id?.trim();
+    return raw || `triage-${Date.now().toString(36)}`;
+  };
+
+  const buildIncidentSnapshot = () => {
+    const firstLine =
+      incidentText
+        .split('\n')
+        .map((l) => l.trim())
+        .find(Boolean)
+        ?.replace(/^\[ALERT\]\s*/i, '') || `${analyzedSeverity} Production Incident`;
+    const serviceLineMatch = incidentText.match(/Service[s]?:\s*(.+)/i);
+    const services = (
+      serviceLineMatch
+        ? serviceLineMatch[1]
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : candidates[0]?.services_affected || []
+    )
+      .slice(0, 20)
+      .map((s) => s.slice(0, 100));
+
+    const evidenceText =
+      feedbackNotes.trim() ||
+      (triage?.fix_steps || [])
+        .map((s) => s.verification_expected)
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' | ');
+
+    return {
+      title: firstLine.slice(0, 280),
+      severity: triage ? analyzedSeverity : severity,
+      services_affected: services,
+      observed_symptoms: incidentText.slice(0, 3500),
+      confirmed_root_cause: (triage?.likely_root_cause.summary || '').slice(0, 3500),
+      verified_resolution_steps: (triage?.fix_steps || [])
+        .slice(0, 25)
+        .map((s) => `${s.step_number}. ${s.title}: ${s.action}`.slice(0, 900)),
+      verification_evidence: evidenceText.slice(0, 3500),
+      what_worked: (
+        feedbackNotes.trim() || `Verified remediation steps resolved ${analyzedSeverity} outage.`
+      ).slice(0, 3500),
+      what_failed: '',
+      postmortem_lessons: (triage?.rollback_advice || '').slice(0, 3500),
+    };
+  };
+
+  const retainVerifiedExperience = async () => {
+    if (!triage) return;
+    setRetainingHindsight(true);
+    try {
+      const res = await retainHindsightMemory({
+        incident_id: getLinkedIncidentUuid(),
+        suggestion_id: getActiveSuggestionId(),
+        human_verified: true,
+        worked: true,
+        notes: (feedbackNotes.trim() || 'Engineer verified root cause and remediation.').slice(0, 3500),
+        incident_snapshot: buildIncidentSnapshot(),
+      });
+      setRetainResult(res);
+      await onRefreshStatus();
+      if (res.ok && res.retained) {
+        setActiveStage('Resolved');
+        onToast('success', res.message);
+      } else if (res.ok && res.deduplicated) {
+        onToast('info', res.message);
+      } else {
+        onToast('error', `Hindsight storage failed: ${res.message}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to store memory in Hindsight.';
+      setRetainResult({
+        ok: false,
+        retained: false,
+        state: 'Connection Error',
+        message: msg,
+      });
+      onToast('error', `Hindsight storage failed: ${msg}`);
+    } finally {
+      setRetainingHindsight(false);
+    }
+  };
+
+  const handleToggleHumanVerified = async () => {
+    const next = !humanVerified;
+    setHumanVerified(next);
+    if (!next) return;
+
+    await handleAddTimeline(
+      `Human verification confirmed root cause (${analyzedSeverity}): ${
+        triage?.likely_root_cause.summary.slice(0, 100) || 'Active incident hypothesis'
+      }`,
+      true
+    );
+
+    if (feedbackVote === true && triage) {
+      await retainVerifiedExperience();
+    } else if (feedbackVote === false) {
+      onToast(
+        'info',
+        'Finding verified in timeline. Failed resolutions are not stored as verified fixes in Hindsight.'
+      );
+    } else {
+      onToast(
+        'info',
+        "Finding marked verified in timeline. Click 'Worked & Retain' below once remediation succeeds to store in Hindsight."
+      );
+    }
+  };
+
   const handleSubmitFeedback = async (worked: boolean) => {
     if (!triage) return;
     setFeedbackVote(worked);
     setSubmittingFeedback(true);
+    setRetainResult(null);
+    const shouldRetain = worked && humanVerified;
     try {
-      const primaryIncidentId = triage.similar_incidents[0]?.incident_id || null;
-      await recordOutcome({
-        incident_id: primaryIncidentId,
-        suggestion_id: triage.suggestion_id,
+      const notes = (
+        feedbackNotes.trim() ||
+        (worked ? 'Suggestion helped mitigate incident.' : 'Suggestion did not resolve issue.')
+      ).slice(0, 3500);
+
+      const res = await recordOutcome({
+        incident_id: getLinkedIncidentUuid(),
+        suggestion_id: getActiveSuggestionId(),
         worked,
-        notes:
-          feedbackNotes.trim() ||
-          (worked ? 'Suggestion helped mitigate incident.' : 'Suggestion did not resolve issue.'),
+        notes,
+        human_verified: humanVerified,
+        retain_in_hindsight: shouldRetain,
+        incident_snapshot: shouldRetain ? buildIncidentSnapshot() : undefined,
       });
+
       setFeedbackSaved(true);
-      await onRefreshKnowledgeBase();
-      onToast('success', 'Outcome saved. Future hybrid rankings will factor this feedback.');
+
+      if (shouldRetain) {
+        const retention = res.hindsightRetention ?? {
+          ok: false,
+          retained: false,
+          state: 'Connection Error' as const,
+          message: 'Server did not return Hindsight storage confirmation.',
+        };
+        setRetainResult(retention);
+        if (retention.ok && retention.retained) {
+          setActiveStage('Resolved');
+        }
+        await Promise.all([onRefreshKnowledgeBase(), onRefreshStatus()]);
+        if (retention.ok && retention.retained) {
+          onToast('success', retention.message);
+        } else if (retention.ok && retention.deduplicated) {
+          onToast('info', retention.message);
+        } else {
+          onToast(
+            'error',
+            `Outcome saved in Supabase, but Hindsight storage failed: ${retention.message}`
+          );
+        }
+      } else {
+        await Promise.all([onRefreshKnowledgeBase(), onRefreshStatus()]);
+        if (worked && !humanVerified) {
+          onToast(
+            'info',
+            "Outcome saved in Supabase only. Click 'Verify Finding' to confirm verification and retain in Hindsight."
+          );
+        } else {
+          onToast(
+            'info',
+            'Outcome saved in Supabase. Failed resolutions are not retained as verified experiences in Hindsight.'
+          );
+        }
+      }
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to save outcome.');
+      const msg = err instanceof Error ? err.message : 'Failed to save outcome.';
+      if (shouldRetain) {
+        setRetainResult({
+          ok: false,
+          retained: false,
+          state: 'Connection Error',
+          message: msg,
+        });
+      }
+      onToast('error', msg);
     } finally {
       setSubmittingFeedback(false);
+    }
+  };
+
+  const handleReflect = async () => {
+    setReflectLoading(true);
+    try {
+      const query = incidentText.trim()
+        ? `What recurring root causes, pitfalls, and verified remediation lessons apply to an outage with these symptoms?\n${incidentText.slice(0, 900)}`
+        : 'Synthesize recurring root causes, verified fixes, and postmortem lessons across stored production incidents.';
+      const res = await reflectHindsight({
+        query,
+        context: triage ? `Current AI hypothesis: ${triage.likely_root_cause.summary}` : undefined,
+      });
+      setReflectResult(res);
+      await onRefreshStatus();
+      if (!res.ok) {
+        onToast('info', res.message);
+      }
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Failed to run Hindsight reflection.');
+    } finally {
+      setReflectLoading(false);
     }
   };
 
@@ -538,12 +750,24 @@ export function InvestigationView({
 
               <div className="resq-inset rounded-xl p-3.5 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Memory Engine</span>
-                  <span className="font-mono text-[#38BDF8]">Supabase Hybrid FTS</span>
+                  <span className="text-zinc-400">Primary Store</span>
+                  <span className="font-mono text-[#38BDF8]">
+                    {status?.supabaseConfigured ? 'Supabase Hybrid FTS' : 'Demo Memory Fallback'}
+                  </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Hindsight Adapter</span>
-                  <span className="font-mono text-zinc-500">Not connected</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Hindsight Memory</span>
+                  <span
+                    className={`font-mono ${
+                      status?.hindsight.state === 'Connection Error'
+                        ? 'text-red-300'
+                        : status?.hindsight.configured
+                        ? 'text-emerald-300'
+                        : 'text-zinc-400'
+                    }`}
+                  >
+                    {status?.hindsight.state || 'Not Connected'}
+                  </span>
                 </div>
               </div>
 
@@ -828,13 +1052,136 @@ export function InvestigationView({
                 </span>
               </div>
 
-              {/* Honest Hindsight Integration Notice */}
-              <div className="resq-inset rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px]">
-                <span className="flex items-center gap-1.5 text-zinc-400">
-                  <Database className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  <span>Hindsight memory connector</span>
-                </span>
-                <span className="font-mono text-zinc-500">Not configured · Postgres active</span>
+              {/* Hindsight Long-Term Memory Status & Recall */}
+              <div className="resq-inset rounded-xl p-3.5 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-zinc-300 font-medium">
+                    <Brain className="w-3.5 h-3.5 text-[#A78BFA]" />
+                    <span>Hindsight Long-Term Memory</span>
+                  </span>
+                  <span
+                    className={`font-mono text-[11px] ${
+                      (hindsightRecall?.status || status?.hindsight.state) === 'Connection Error'
+                        ? 'text-red-300'
+                        : hindsightRecall?.status === 'Memory Recall Successful' ||
+                          status?.hindsight.configured
+                        ? 'text-emerald-300'
+                        : 'text-zinc-400'
+                    }`}
+                  >
+                    {hindsightRecall?.status || status?.hindsight.state || 'Not Connected'}
+                  </span>
+                </div>
+
+                {hindsightRecall && hindsightRecall.memories.length > 0 ? (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+                      <span>{hindsightRecall.count} recalled experience(s)</span>
+                      {hindsightRecall.latencyMs !== undefined && (
+                        <span>{hindsightRecall.latencyMs}ms</span>
+                      )}
+                    </div>
+                    <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                      {hindsightRecall.memories.map((mem) => (
+                        <div
+                          key={mem.id}
+                          className="rounded-lg border border-white/[0.06] bg-[#121217] p-2.5 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-400">
+                            <span className="text-[#A78BFA] uppercase">{mem.type}</span>
+                            <span>
+                              {mem.relevance_score !== null
+                                ? `${mem.relevance_score}% relevance`
+                                : mem.document_id || mem.id.slice(0, 8)}
+                            </span>
+                          </div>
+                          {mem.context && (
+                            <p className="text-[11px] font-medium text-zinc-200">{mem.context}</p>
+                          )}
+                          <p className="text-[11px] text-zinc-400 line-clamp-3 leading-relaxed">
+                            {mem.text}
+                          </p>
+                          {mem.entities.length > 0 && (
+                            <p className="text-[10px] font-mono text-zinc-500 truncate">
+                              Entities: {mem.entities.join(', ')}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 leading-snug">
+                    <span>
+                      {hindsightRecall?.message ||
+                        status?.hindsight.lastError ||
+                        'Hindsight is not configured; Supabase PostgreSQL fallback active.'}
+                    </span>
+                    {!status?.hindsight.configured && (
+                      <button
+                        type="button"
+                        onClick={onOpenSettings}
+                        className="text-[#38BDF8] hover:text-sky-200 font-medium whitespace-nowrap shrink-0"
+                      >
+                        Settings
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+                  <span className="text-[11px] text-zinc-500">
+                    Synthesize patterns across past experiences
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleReflect}
+                    disabled={reflectLoading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#121217] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-[#1E1E26] disabled:opacity-50 transition-colors shrink-0"
+                  >
+                    {reflectLoading ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3 text-[#A78BFA]" />
+                    )}
+                    <span>Reflect</span>
+                  </button>
+                </div>
+
+                {reflectResult && (
+                  <div className="rounded-lg border border-[#8B5CF6]/30 bg-[#161522] p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-[#A78BFA]">
+                        Hindsight Reflection (AI Synthesis)
+                      </span>
+                      <span className="font-mono text-zinc-400">{reflectResult.state}</span>
+                    </div>
+                    {reflectResult.ok ? (
+                      <>
+                        <p className="text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                          {reflectResult.synthesis}
+                        </p>
+                        {reflectResult.sourceFacts.length > 0 && (
+                          <div className="pt-1.5 border-t border-white/[0.06] space-y-1">
+                            <p className="text-[10px] font-mono text-zinc-400 uppercase">
+                              Verified Source Facts ({reflectResult.sourceFacts.length})
+                            </p>
+                            {reflectResult.sourceFacts.slice(0, 3).map((fact) => (
+                              <p
+                                key={fact.id}
+                                className="text-[11px] text-zinc-400 leading-snug line-clamp-2"
+                              >
+                                • {fact.text}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-zinc-400">{reflectResult.message}</p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {triage.no_similar_match || triage.similar_incidents.length === 0 ? (
@@ -1164,7 +1511,7 @@ export function InvestigationView({
                 )}
               </section>
 
-              {/* Outcome Learning Loop */}
+              {/* Outcome Learning Loop + Verified Hindsight Retention */}
               <section className="resq-card rounded-2xl p-6 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1172,44 +1519,81 @@ export function InvestigationView({
                       Resolution Outcome Feedback
                     </h3>
                     <p className="text-xs text-zinc-400">
-                      Save outcome telemetry to improve future hybrid search rankings.
+                      Save outcome telemetry to Supabase and retain engineer-verified resolutions in Hindsight.
                     </p>
                   </div>
                   {feedbackSaved && (
-                    <span className="inline-flex items-center gap-1.5 text-xs text-emerald-300 font-medium">
+                    <span className="inline-flex items-center gap-1.5 text-xs text-[#38BDF8] font-medium">
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>Saved</span>
+                      <span>Saved in Supabase</span>
                     </span>
                   )}
                 </div>
+
+                {!humanVerified ? (
+                  <div className="rounded-xl border border-amber-600/35 bg-amber-950/20 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+                    <span>
+                      {feedbackVote === true
+                        ? 'Outcome marked worked in Supabase. Click Verify Finding to confirm and retain this verified resolution in Hindsight.'
+                        : 'Human verification is pending — confirm the root cause before marking Worked & Retain to store in Hindsight long-term memory.'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={retainingHindsight || submittingFeedback}
+                      onClick={handleToggleHumanVerified}
+                      className="font-semibold text-[#F97316] hover:text-[#FB923C] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {retainingHindsight ? 'Retaining...' : 'Verify Finding'}
+                    </button>
+                  </div>
+                ) : !retainResult && !submittingFeedback && !retainingHindsight && feedbackVote !== false ? (
+                  <div className="rounded-xl border border-[#8B5CF6]/35 bg-[#8B5CF6]/10 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-zinc-200">
+                    <span>
+                      Finding verified in timeline — not yet stored in Hindsight. Click{' '}
+                      <strong className="text-white">Worked &amp; Retain</strong> below once remediation succeeds.
+                    </span>
+                  </div>
+                ) : null}
 
                 <div className="flex flex-col sm:flex-row gap-2.5">
                   <input
                     type="text"
                     value={feedbackNotes}
                     onChange={(e) => setFeedbackNotes(e.target.value)}
-                    placeholder="Optional notes on what worked or failed..."
+                    placeholder="Verification evidence & notes on what worked or failed..."
                     className="flex-1 rounded-xl border border-white/[0.08] bg-[#121217] px-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-[#8B5CF6]/70 focus:outline-none"
                   />
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={submittingFeedback}
+                      disabled={submittingFeedback || retainingHindsight}
                       onClick={() => handleSubmitFeedback(true)}
-                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
                         feedbackVote === true
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
                           : 'border-white/10 bg-[#121217] text-zinc-200 hover:bg-white/[0.06]'
                       }`}
                     >
-                      <ThumbsUp className="w-3.5 h-3.5" />
-                      <span>Worked</span>
+                      {submittingFeedback || retainingHindsight ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ThumbsUp className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {submittingFeedback || retainingHindsight
+                          ? humanVerified || retainingHindsight
+                            ? 'Retaining...'
+                            : 'Saving...'
+                          : humanVerified
+                          ? 'Worked & Retain'
+                          : 'Worked'}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      disabled={submittingFeedback}
+                      disabled={submittingFeedback || retainingHindsight}
                       onClick={() => handleSubmitFeedback(false)}
-                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
                         feedbackVote === false
                           ? 'border-red-500/50 bg-red-500/15 text-red-200'
                           : 'border-white/10 bg-[#121217] text-zinc-200 hover:bg-white/[0.06]'
@@ -1220,6 +1604,42 @@ export function InvestigationView({
                     </button>
                   </div>
                 </div>
+
+                {retainResult && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start justify-between gap-3 ${
+                      retainResult.ok && (retainResult.retained || retainResult.deduplicated)
+                        ? 'border-emerald-700/50 bg-emerald-950/30 text-emerald-200'
+                        : 'border-red-700/50 bg-red-950/30 text-red-200'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Brain
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          retainResult.ok && (retainResult.retained || retainResult.deduplicated)
+                            ? 'text-emerald-300'
+                            : 'text-red-300'
+                        }`}
+                      />
+                      <div className="space-y-0.5 min-w-0">
+                        <p className="font-semibold">{retainResult.state}</p>
+                        <p className="text-[11px] opacity-90 break-words">{retainResult.message}</p>
+                      </div>
+                    </div>
+                    {(!retainResult.ok || (!retainResult.retained && !retainResult.deduplicated)) &&
+                      humanVerified &&
+                      feedbackVote === true && (
+                        <button
+                          type="button"
+                          disabled={retainingHindsight}
+                          onClick={retainVerifiedExperience}
+                          className="font-semibold text-red-200 hover:text-white underline whitespace-nowrap shrink-0"
+                        >
+                          {retainingHindsight ? 'Retrying...' : 'Retry Retain'}
+                        </button>
+                      )}
+                  </div>
+                )}
               </section>
             </div>
 

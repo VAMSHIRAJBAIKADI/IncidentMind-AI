@@ -322,6 +322,19 @@ export function ProfilePopover({
           </div>
           <div className="flex items-center justify-between text-zinc-400">
             <span className="inline-flex items-center gap-1">
+              <Sparkles className="w-3 h-3 text-[#A78BFA]" />
+              Hindsight
+            </span>
+            <span
+              className={`truncate max-w-[140px] ${
+                status?.hindsight.configured ? 'text-emerald-300' : 'text-zinc-400'
+              }`}
+            >
+              {status?.hindsight.state || 'Not Connected'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-zinc-400">
+            <span className="inline-flex items-center gap-1">
               <Clock className="w-3 h-3 text-[#F472B6]" />
               Model
             </span>

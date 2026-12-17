@@ -78,11 +78,41 @@ export const DraftPostmortemSchema = z.object({
   extracted_incident: ExtractedIncidentSchema,
 });
 
+export const VerifiedIncidentSnapshotSchema = z.object({
+  title: z.string().trim().min(1).max(300),
+  severity: SeveritySchema.default('SEV2'),
+  services_affected: z.array(z.string().max(120)).max(20).default([]),
+  observed_symptoms: z.string().max(4000).default(''),
+  confirmed_root_cause: z.string().max(4000).default(''),
+  verified_resolution_steps: z.array(z.string().max(1000)).max(25).default([]),
+  verification_evidence: z.string().max(4000).default(''),
+  what_worked: z.string().max(4000).default(''),
+  what_failed: z.string().max(4000).default(''),
+  postmortem_lessons: z.string().max(4000).default(''),
+});
+
 export const OutcomeCreateSchema = z.object({
   incident_id: z.string().uuid().nullable().optional(),
-  suggestion_id: z.string().min(1),
+  suggestion_id: z.string().trim().min(1).max(200),
   worked: z.boolean(),
-  notes: z.string().max(2000).default(''),
+  notes: z.string().max(4000).default(''),
+  human_verified: z.boolean().optional().default(false),
+  retain_in_hindsight: z.boolean().optional().default(false),
+  incident_snapshot: VerifiedIncidentSnapshotSchema.optional(),
+});
+
+export const HindsightReflectSchema = z.object({
+  query: z.string().min(3).max(2000),
+  context: z.string().max(3000).optional(),
+});
+
+export const HindsightRetainSchema = z.object({
+  incident_id: z.string().uuid().nullable().optional(),
+  suggestion_id: z.string().trim().min(1).max(200).optional(),
+  human_verified: z.boolean(),
+  worked: z.boolean(),
+  notes: z.string().max(4000).default(''),
+  incident_snapshot: VerifiedIncidentSnapshotSchema,
 });
 
 export const TimelineCreateSchema = z.object({

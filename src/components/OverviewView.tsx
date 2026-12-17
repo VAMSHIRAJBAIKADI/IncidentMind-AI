@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type {
   AnalyticsData,
+  AppStatus,
   ChatMessage,
   HybridCandidate,
   Incident,
@@ -34,6 +35,7 @@ import { streamChat } from '../lib/api';
 export type IncidentStage = 'Triage' | 'Investigating' | 'Fixing' | 'Resolved';
 
 interface OverviewViewProps {
+  status: AppStatus | null;
   incidents: Incident[];
   runbooks: Runbook[];
   outcomes: Outcome[];
@@ -52,6 +54,7 @@ interface OverviewViewProps {
   ) => void;
   onInspectIncident: (incident: Incident) => void;
   onLoadDemoAlert: () => void;
+  onOpenSettings: () => void;
   onQuickPromptToChat: (prompt: string) => void;
   onToast: (type: 'error' | 'success' | 'info', message: string) => void;
 }
@@ -104,6 +107,7 @@ function buildDonutSegments(
 }
 
 export function OverviewView({
+  status,
   incidents,
   runbooks,
   outcomes,
@@ -120,6 +124,7 @@ export function OverviewView({
   onNavigate,
   onInspectIncident,
   onLoadDemoAlert,
+  onOpenSettings,
   onQuickPromptToChat,
   onToast,
 }: OverviewViewProps) {
@@ -719,14 +724,32 @@ export function OverviewView({
 
         {/* C. AI Memory Insights */}
         <div className="lg:col-span-4 resq-card rounded-2xl p-5 flex flex-col justify-between space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-base font-semibold text-white">AI Memory Insights</h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Postgres hybrid memory · Hindsight optional
+                {status?.supabaseConfigured ? 'Supabase PostgreSQL' : 'Demo memory'} · Hindsight:{' '}
+                <span
+                  className={
+                    status?.hindsight.state === 'Connection Error'
+                      ? 'text-red-300'
+                      : status?.hindsight.configured
+                      ? 'text-emerald-300'
+                      : 'text-zinc-400'
+                  }
+                >
+                  {status?.hindsight.state || 'Not Connected'}
+                </span>
               </p>
             </div>
-            <Database className="w-4 h-4 text-[#8B5CF6]" />
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="Configure memory connectors"
+              className="p-1.5 rounded-lg hover:bg-white/[0.06] transition-colors"
+            >
+              <Database className="w-4 h-4 text-[#8B5CF6]" />
+            </button>
           </div>
 
           {/* Learned Incidents */}

@@ -4,6 +4,10 @@ import type {
   ChatMessage,
   DraftPostmortem,
   ExtractedIncidentInput,
+  HindsightConnectionState,
+  HindsightRecallSummary,
+  HindsightReflectResponse,
+  HindsightRetainResponse,
   HybridCandidate,
   Incident,
   Outcome,
@@ -101,6 +105,64 @@ export async function testGroqConnection(): Promise<{ ok: boolean; model: string
   return handleJsonResponse(res);
 }
 
+export async function testHindsightConnection(): Promise<{
+  ok: boolean;
+  state: HindsightConnectionState;
+  baseUrl: string;
+  bankIdConfigured: boolean;
+  apiVersion: string | null;
+  bankVerified: boolean;
+  recallVerified: boolean;
+  latencyMs: number;
+  message: string;
+}> {
+  const res = await fetch('/api/test/hindsight', { method: 'POST' });
+  return handleJsonResponse(res);
+}
+
+export async function reflectHindsight(params: {
+  query: string;
+  context?: string;
+}): Promise<HindsightReflectResponse> {
+  const res = await fetch('/api/hindsight/reflect', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(params),
+  });
+  return handleJsonResponse<HindsightReflectResponse>(res);
+}
+
+export async function retainHindsightMemory(input: {
+  incident_id?: string | null;
+  suggestion_id?: string | null;
+  human_verified: boolean;
+  worked: boolean;
+  notes: string;
+  incident_snapshot: {
+    title: string;
+    severity: Severity;
+    services_affected: string[];
+    observed_symptoms: string;
+    confirmed_root_cause: string;
+    verified_resolution_steps: string[];
+    verification_evidence: string;
+    what_worked: string;
+    what_failed: string;
+    postmortem_lessons: string;
+  };
+}): Promise<HindsightRetainResponse> {
+  const res = await fetch('/api/hindsight/retain', {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !(data as HindsightRetainResponse).state) {
+    throw new Error((data as { error?: string }).error || `Hindsight retain failed (${res.status})`);
+  }
+  return data as HindsightRetainResponse;
+}
+
 export async function streamTriage(params: {
   incidentText: string;
   severity: Severity;
@@ -108,6 +170,7 @@ export async function streamTriage(params: {
 }): Promise<{
   triage: TriageResult;
   candidates: HybridCandidate[];
+  hindsightRecall?: HindsightRecallSummary;
   truncated: boolean;
   originalLength: number;
   keptLength: number;
@@ -136,6 +199,7 @@ export async function streamTriage(params: {
   let finalResult: {
     triage: TriageResult;
     candidates: HybridCandidate[];
+    hindsightRecall?: HindsightRecallSummary;
     truncated: boolean;
     originalLength: number;
     keptLength: number;
@@ -337,14 +401,27 @@ export async function recordOutcome(input: {
   suggestion_id: string;
   worked: boolean;
   notes: string;
-}): Promise<Outcome> {
+  human_verified?: boolean;
+  retain_in_hindsight?: boolean;
+  incident_snapshot?: {
+    title: string;
+    severity: Severity;
+    services_affected: string[];
+    observed_symptoms: string;
+    confirmed_root_cause: string;
+    verified_resolution_steps: string[];
+    verification_evidence: string;
+    what_worked: string;
+    what_failed: string;
+    postmortem_lessons: string;
+  };
+}): Promise<{ outcome: Outcome; hindsightRetention?: HindsightRetainResponse }> {
   const res = await fetch('/api/outcomes', {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(input),
   });
-  const data = await handleJsonResponse<{ outcome: Outcome }>(res);
-  return data.outcome;
+  return handleJsonResponse<{ outcome: Outcome; hindsightRetention?: HindsightRetainResponse }>(res);
 }
 
 export async function fetchTimeline(incidentId?: string | null): Promise<TimelineEntry[]> {

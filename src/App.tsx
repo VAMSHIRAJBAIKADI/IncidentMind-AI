@@ -10,6 +10,7 @@ import type {
   AnalyticsData,
   AppStatus,
   ExtractedIncidentInput,
+  HindsightRecallSummary,
   HybridCandidate,
   Incident,
   Outcome,
@@ -86,6 +87,7 @@ export default function App() {
   const [analyzedSeverity, setAnalyzedSeverity] = useState<Severity>('SEV1');
   const [triage, setTriage] = useState<TriageResult | null>(null);
   const [candidates, setCandidates] = useState<HybridCandidate[]>([]);
+  const [hindsightRecall, setHindsightRecall] = useState<HindsightRecallSummary | null>(null);
   const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([]);
   const [activeStage, setActiveStage] = useState<IncidentStage>('Triage');
   const [humanVerified, setHumanVerified] = useState(false);
@@ -240,6 +242,7 @@ ${(inc.error_signatures || []).join('\n')}`;
     setSeverity(inc.severity);
     setIncidentText(formatted);
     setTriage(null);
+    setHindsightRecall(null);
     setActiveStage('Triage');
     setHumanVerified(false);
     setActiveDetectedAt(Date.now());
@@ -462,6 +465,7 @@ ${(inc.error_signatures || []).join('\n')}`;
         <main className="flex-1 px-5 sm:px-8 py-7">
           {activeTab === 'overview' && (
             <OverviewView
+              status={status}
               incidents={incidents}
               runbooks={runbooks}
               outcomes={outcomes}
@@ -481,6 +485,7 @@ ${(inc.error_signatures || []).join('\n')}`;
                 setEditorOpen(true);
               }}
               onLoadDemoAlert={handleLoadDemoAlert}
+              onOpenSettings={() => setSettingsOpen(true)}
               onQuickPromptToChat={(prompt) => {
                 setPendingChatPrompt(prompt);
                 setActiveTab('investigation');
@@ -509,6 +514,7 @@ ${(inc.error_signatures || []).join('\n')}`;
 
           {activeTab === 'investigation' && (
             <InvestigationView
+              status={status}
               incidentText={incidentText}
               setIncidentText={setIncidentText}
               severity={severity}
@@ -519,8 +525,12 @@ ${(inc.error_signatures || []).join('\n')}`;
               setTriage={setTriage}
               candidates={candidates}
               setCandidates={setCandidates}
+              hindsightRecall={hindsightRecall}
+              setHindsightRecall={setHindsightRecall}
               timelineEntries={timelineEntries}
               onRefreshTimeline={refreshTimeline}
+              onRefreshStatus={refreshStatus}
+              onOpenSettings={() => setSettingsOpen(true)}
               runbooks={runbooks}
               activeStage={activeStage}
               setActiveStage={setActiveStage}

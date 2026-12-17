@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { X, CheckCircle2, AlertTriangle, Loader2, KeyRound, Database } from 'lucide-react';
+import { X, CheckCircle2, AlertTriangle, Loader2, KeyRound, Database, Brain } from 'lucide-react';
 import {
   getStoredGroqKey,
   getStoredGroqModel,
@@ -7,6 +7,7 @@ import {
   setStoredGroqKey,
   setStoredGroqModel,
   testGroqConnection,
+  testHindsightConnection,
   testSupabaseConnection,
 } from '../lib/api';
 import type { AppStatus } from '../shared/types';
@@ -34,6 +35,12 @@ export function SettingsModal({ open, status, onClose, onSettingsUpdated }: Sett
   const [groqTestResult, setGroqTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [testingSupa, setTestingSupa] = useState(false);
   const [supaTestResult, setSupaTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testingHindsight, setTestingHindsight] = useState(false);
+  const [hindsightTestResult, setHindsightTestResult] = useState<{
+    ok: boolean;
+    state: string;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -44,6 +51,7 @@ export function SettingsModal({ open, status, onClose, onSettingsUpdated }: Sett
       setModelInput(existingModel);
       setGroqTestResult(null);
       setSupaTestResult(null);
+      setHindsightTestResult(null);
     }
   }, [open, status]);
 
@@ -98,6 +106,24 @@ export function SettingsModal({ open, status, onClose, onSettingsUpdated }: Sett
       setSupaTestResult({ ok: false, message: err instanceof Error ? err.message : 'Connection failed' });
     } finally {
       setTestingSupa(false);
+    }
+  };
+
+  const handleTestHindsight = async () => {
+    setTestingHindsight(true);
+    setHindsightTestResult(null);
+    try {
+      const res = await testHindsightConnection();
+      setHindsightTestResult({ ok: res.ok, state: res.state, message: res.message });
+      onSettingsUpdated();
+    } catch (err) {
+      setHindsightTestResult({
+        ok: false,
+        state: 'Connection Error',
+        message: err instanceof Error ? err.message : 'Hindsight connection test failed',
+      });
+    } finally {
+      setTestingHindsight(false);
     }
   };
 
@@ -287,6 +313,86 @@ export function SettingsModal({ open, status, onClose, onSettingsUpdated }: Sett
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 )}
                 <span className="font-mono break-all">{supaTestResult.message}</span>
+              </div>
+            )}
+          </section>
+
+          <div className="border-t border-white/[0.07]" />
+
+          <section className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Brain className="w-4 h-4 text-[#A78BFA]" />
+                <span>Hindsight Cloud Long-Term Memory</span>
+              </div>
+              <span
+                className={`text-xs font-mono ${
+                  status?.hindsight.state === 'Connection Error'
+                    ? 'text-red-300'
+                    : status?.hindsight.configured
+                    ? 'text-emerald-300'
+                    : 'text-zinc-400'
+                }`}
+              >
+                {status?.hindsight.state || 'Not Connected'}
+              </span>
+            </div>
+
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Server-only agent memory powered by{' '}
+              <span className="font-mono text-zinc-200">@vectorize-io/hindsight-client</span>. Configure{' '}
+              <span className="font-mono text-zinc-200">HINDSIGHT_BASE_URL</span>,{' '}
+              <span className="font-mono text-zinc-200">HINDSIGHT_API_KEY</span>, and{' '}
+              <span className="font-mono text-zinc-200">HINDSIGHT_BANK_ID</span> in server Secrets /{' '}
+              <span className="font-mono text-zinc-200">.env</span>. Keys are never sent to the browser.
+            </p>
+
+            <div className="resq-inset rounded-xl px-3.5 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Endpoint</span>
+                <span className="text-zinc-200 truncate">
+                  {status?.hindsight.baseUrl || 'https://api.hindsight.ai'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-zinc-500">Bank ID</span>
+                <span className="text-zinc-200">
+                  {status?.hindsight.maskedBankId || 'Not configured'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleTestHindsight}
+                disabled={testingHindsight}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-white/10 bg-[#121217] text-xs font-medium text-zinc-200 hover:bg-[#1E1E26] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                {testingHindsight && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Test Hindsight connection</span>
+              </button>
+            </div>
+
+            {hindsightTestResult && (
+              <div
+                className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs ${
+                  hindsightTestResult.ok
+                    ? 'border-emerald-700/60 bg-emerald-950/40 text-emerald-200'
+                    : 'border-red-700/60 bg-red-950/40 text-red-200'
+                }`}
+              >
+                {hindsightTestResult.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5">
+                  <p className="font-semibold">{hindsightTestResult.state}</p>
+                  <p className="font-mono break-all text-[11px] opacity-90">
+                    {hindsightTestResult.message}
+                  </p>
+                </div>
               </div>
             )}
           </section>

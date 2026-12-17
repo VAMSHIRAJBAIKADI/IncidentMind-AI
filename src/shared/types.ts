@@ -150,12 +150,79 @@ export interface HybridCandidate extends Incident {
   };
 }
 
+export type HindsightConnectionState =
+  | 'Connected'
+  | 'Not Connected'
+  | 'Connection Error'
+  | 'Memory Recall Successful'
+  | 'Memory Retention Successful';
+
+export interface HindsightStatus {
+  configured: boolean;
+  state: HindsightConnectionState;
+  baseUrl: string;
+  bankIdConfigured: boolean;
+  maskedBankId: string | null;
+  lastOperation: string | null;
+  lastOperationAt: string | null;
+  lastError: string | null;
+}
+
+export interface HindsightMemoryItem {
+  id: string;
+  text: string;
+  type: string;
+  context: string | null;
+  entities: string[];
+  tags: string[];
+  document_id: string | null;
+  occurred_start: string | null;
+  metadata: Record<string, string>;
+  relevance_score: number | null;
+}
+
+export interface HindsightRecallSummary {
+  status: HindsightConnectionState;
+  count: number;
+  memories: HindsightMemoryItem[];
+  fallbackUsed: boolean;
+  message: string;
+  latencyMs?: number;
+}
+
+export interface HindsightRetainResponse {
+  ok: boolean;
+  retained: boolean;
+  deduplicated?: boolean;
+  documentId?: string;
+  bankId?: string;
+  itemsCount?: number;
+  latencyMs?: number;
+  state: HindsightConnectionState;
+  message: string;
+}
+
+export interface HindsightReflectResponse {
+  ok: boolean;
+  state: HindsightConnectionState;
+  synthesis: string;
+  sourceFacts: Array<{
+    id: string;
+    text: string;
+    type: string;
+    context: string | null;
+    document_id: string | null;
+  }>;
+  message: string;
+}
+
 export interface AppStatus {
   supabaseConfigured: boolean;
   supabaseMode: 'supabase' | 'demo';
   groqEnvConfigured: boolean;
   defaultModel: string;
   maskedEnvGroqKey: string | null;
+  hindsight: HindsightStatus;
 }
 
 export interface AnalyticsData {

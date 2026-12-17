@@ -8,6 +8,7 @@ import {
   createTimelineEntry,
   deleteIncident,
   getAnalyticsData,
+  getIncidentById,
   listIncidents,
   listOutcomes,
   listRunbooks,
@@ -27,13 +28,22 @@ import {
   truncateLogInput,
 } from './groq.ts';
 import {
+  checkHindsightConnection,
+  getHindsightRuntimeStatus,
+  recallIncidentMemories,
+  reflectOnIncidentHistory,
+  retainIncidentMemory,
+} from './hindsight.ts';
+import {
   ExtractedIncidentSchema,
+  HindsightReflectSchema,
+  HindsightRetainSchema,
   OutcomeCreateSchema,
   RunbookCreateSchema,
   SeveritySchema,
   TimelineCreateSchema,
 } from '../src/shared/schemas.ts';
-import type { ChatMessage, Severity, TriageResult } from '../src/shared/types.ts';
+import type { ChatMessage, HindsightRetainResponse, Severity, TriageResult } from '../src/shared/types.ts';
 
 export const apiRouter = Router();
 
@@ -56,12 +66,76 @@ apiRouter.get('/status', (_req: Request, res: Response) => {
     groqEnvConfigured: Boolean(cfg.groqApiKey),
     defaultModel: cfg.groqModel,
     maskedEnvGroqKey: maskSecret(cfg.groqApiKey),
+    hindsight: getHindsightRuntimeStatus(),
   });
 });
 
 apiRouter.post('/test/supabase', async (_req: Request, res: Response) => {
   const result = await testSupabaseConnection();
   res.status(result.ok ? 200 : 200).json(result);
+});
+
+apiRouter.post('/test/hindsight', async (_req: Request, res: Response) => {
+  const result = await checkHindsightConnection();
+  res.json(result);
+});
+
+apiRouter.post('/hindsight/reflect', async (req: Request, res: Response) => {
+  const parsed = HindsightReflectSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Invalid reflection query: ${parsed.error.issues[0]?.message}` });
+    return;
+  }
+
+  const result = await reflectOnIncidentHistory({
+    query: parsed.data.query,
+    context: parsed.data.context,
+  });
+  res.json(result);
+});
+
+apiRouter.post('/hindsight/retain', async (req: Request, res: Response) => {
+  const parsed = HindsightRetainSchema.safeParse(req.body);
+  if (!parsed.success) {
+    console.warn('[Hindsight] /api/hindsight/retain validation failed:', parsed.error.issues);
+    res.status(400).json({ error: `Invalid retain payload: ${parsed.error.issues[0]?.message}` });
+    return;
+  }
+
+  if (!parsed.data.human_verified || !parsed.data.worked) {
+    res.status(400).json({
+      error: 'Only engineer-verified resolutions marked as worked can be retained in Hindsight.',
+    });
+    return;
+  }
+
+  const linkedIncident = parsed.data.incident_id
+    ? await getIncidentById(parsed.data.incident_id).catch(() => null)
+    : null;
+  const snap = parsed.data.incident_snapshot;
+
+  const result = await retainIncidentMemory({
+    incidentId: parsed.data.incident_id ?? null,
+    suggestionId: parsed.data.suggestion_id ?? null,
+    title: snap.title || linkedIncident?.title || 'Verified Production Incident',
+    severity: snap.severity || linkedIncident?.severity || 'SEV2',
+    servicesAffected: snap.services_affected?.length
+      ? snap.services_affected
+      : linkedIncident?.services_affected || [],
+    observedSymptoms: snap.observed_symptoms || linkedIncident?.symptoms || '',
+    confirmedRootCause: snap.confirmed_root_cause || linkedIncident?.root_cause || '',
+    verifiedResolutionSteps: snap.verified_resolution_steps?.length
+      ? snap.verified_resolution_steps
+      : linkedIncident?.resolution_steps || [],
+    verificationEvidence: snap.verification_evidence || parsed.data.notes || '',
+    whatWorked: snap.what_worked || parsed.data.notes || '',
+    whatFailed: snap.what_failed || '',
+    postmortemLessons: snap.postmortem_lessons || linkedIncident?.postmortem_lessons || '',
+    humanVerified: true,
+    worked: true,
+  });
+
+  res.status(result.ok ? 200 : 502).json(result);
 });
 
 apiRouter.post('/test/groq', async (req: Request, res: Response) => {
@@ -127,17 +201,20 @@ apiRouter.post('/triage', async (req: Request, res: Response) => {
 
     sendSse(res, 'status', {
       phase: 'searching',
-      message: 'Running hybrid keyword + semantic search across incident memory...',
+      message: 'Searching Supabase incident records & recalling Hindsight long-term memory...',
     });
 
-    const [candidates, runbooks] = await Promise.all([
+    const [candidates, runbooks, hindsightRecall] = await Promise.all([
       searchIncidentsHybrid(trunc.text, [], [], 5),
       listRunbooks(),
+      recallIncidentMemories({ incidentText: trunc.text, severity, limit: 5 }),
     ]);
 
     sendSse(res, 'status', {
       phase: 'analyzing',
-      message: `Re-ranking ${candidates.length} historical candidates with ${model}...`,
+      message: `Analyzing ${candidates.length} Supabase candidate(s) + ${hindsightRecall.count} Hindsight memor${
+        hindsightRecall.count === 1 ? 'y' : 'ies'
+      } with ${model}...`,
     });
 
     const triage = await runTriageAnalysis({
@@ -147,6 +224,7 @@ apiRouter.post('/triage', async (req: Request, res: Response) => {
       severity,
       candidates,
       runbooks,
+      hindsightMemories: hindsightRecall.memories,
       onRetry429: (attempt, delayMs) => {
         sendSse(res, 'status', {
           phase: 'rate_limited_retrying',
@@ -164,6 +242,7 @@ apiRouter.post('/triage', async (req: Request, res: Response) => {
     sendSse(res, 'result', {
       triage,
       candidates,
+      hindsightRecall,
       truncated: trunc.truncated,
       originalLength: trunc.originalLength,
       keptLength: trunc.keptLength,
@@ -197,19 +276,24 @@ apiRouter.post('/chat/stream', async (req: Request, res: Response) => {
 
   try {
     const trunc = truncateLogInput(incidentText, 6000);
-    const candidates = trunc.text ? await searchIncidentsHybrid(trunc.text, [], [], 5) : [];
+    const [candidates, hindsightRecall] = trunc.text
+      ? await Promise.all([
+          searchIncidentsHybrid(trunc.text, [], [], 5),
+          recallIncidentMemories({ incidentText: trunc.text, limit: 4 }),
+        ])
+      : [[], null];
 
     const systemPrompt = `You are an expert SRE Incident Response Agent continuing a live troubleshooting session.
 
 ${AGENT_BEHAVIOR_RULES}
 
-CURRENT INCIDENT CONTEXT:
+CURRENT INCIDENT CONTEXT (active observations):
 ${trunc.text || 'No active incident pasted yet.'}
 
-CURRENT TRIAGE SUMMARY:
+CURRENT TRIAGE SUMMARY (AI-assisted analysis):
 ${triage ? JSON.stringify(triage, null, 2) : 'None yet.'}
 
-RETRIEVED HISTORICAL INCIDENTS (cite ONLY IDs from this list):
+RETRIEVED HISTORICAL INCIDENTS FROM SUPABASE (cite ONLY IDs from this list):
 ${JSON.stringify(
   candidates.map((c) => ({
     id: c.id,
@@ -219,6 +303,19 @@ ${JSON.stringify(
     resolution_steps: c.resolution_steps,
     time_to_resolve: c.time_to_resolve,
     outcome_history: c.outcome_history,
+  })),
+  null,
+  2
+)}
+
+HINDSIGHT LONG-TERM MEMORIES (${hindsightRecall?.count ?? 0} recalled):
+${JSON.stringify(
+  (hindsightRecall?.memories || []).map((m) => ({
+    id: m.id,
+    type: m.type,
+    context: m.context,
+    relevance_score: m.relevance_score,
+    content: m.text,
   })),
   null,
   2
@@ -467,14 +564,60 @@ apiRouter.get('/outcomes', async (_req: Request, res: Response) => {
 apiRouter.post('/outcomes', async (req: Request, res: Response) => {
   const parsed = OutcomeCreateSchema.safeParse(req.body);
   if (!parsed.success) {
+    console.warn('[Outcomes] /api/outcomes validation failed:', parsed.error.issues);
     res.status(400).json({ error: `Invalid outcome: ${parsed.error.issues[0]?.message}` });
     return;
   }
 
   try {
-    const outcome = await createOutcome(parsed.data);
-    res.status(201).json({ outcome });
+    const outcome = await createOutcome({
+      incident_id: parsed.data.incident_id ?? null,
+      suggestion_id: parsed.data.suggestion_id,
+      worked: parsed.data.worked,
+      notes: parsed.data.notes,
+    });
+
+    let hindsightRetention: HindsightRetainResponse | undefined;
+    if (parsed.data.retain_in_hindsight) {
+      const linkedIncident = parsed.data.incident_id
+        ? await getIncidentById(parsed.data.incident_id).catch(() => null)
+        : null;
+      const snap = parsed.data.incident_snapshot;
+
+      console.info('[Outcomes] Outcome saved in Supabase; invoking Hindsight retention...', {
+        outcomeId: outcome.id,
+        suggestionId: parsed.data.suggestion_id,
+        humanVerified: parsed.data.human_verified,
+        worked: parsed.data.worked,
+      });
+
+      hindsightRetention = await retainIncidentMemory({
+        incidentId: parsed.data.incident_id ?? null,
+        suggestionId: parsed.data.suggestion_id,
+        title: snap?.title || linkedIncident?.title || `Triage ${parsed.data.suggestion_id}`,
+        severity: snap?.severity || linkedIncident?.severity || 'SEV2',
+        servicesAffected:
+          snap?.services_affected?.length
+            ? snap.services_affected
+            : linkedIncident?.services_affected || [],
+        observedSymptoms: snap?.observed_symptoms || linkedIncident?.symptoms || '',
+        confirmedRootCause: snap?.confirmed_root_cause || linkedIncident?.root_cause || '',
+        verifiedResolutionSteps:
+          snap?.verified_resolution_steps?.length
+            ? snap.verified_resolution_steps
+            : linkedIncident?.resolution_steps || [],
+        verificationEvidence: snap?.verification_evidence || parsed.data.notes,
+        whatWorked: snap?.what_worked || parsed.data.notes,
+        whatFailed: snap?.what_failed || (!parsed.data.worked ? parsed.data.notes : ''),
+        postmortemLessons: snap?.postmortem_lessons || linkedIncident?.postmortem_lessons || '',
+        humanVerified: Boolean(parsed.data.human_verified),
+        worked: parsed.data.worked,
+      });
+    }
+
+    res.status(201).json({ outcome, hindsightRetention });
   } catch (err) {
+    console.error('[Outcomes] Failed to record outcome:', err);
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record outcome.' });
   }
 });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type {
   DraftPostmortem,
   ExtractedIncidentInput,
+  HindsightMemoryItem,
   HybridCandidate,
   Runbook,
   Severity,
@@ -166,9 +167,9 @@ export async function callGroqJsonValidated<T>(options: {
 export const AGENT_BEHAVIOR_RULES = `
 AGENT BEHAVIOR RULES:
 1. Be concise and action-first. Lead with the most likely fix, then the reasoning.
-2. Cite incident IDs for EVERY claim drawn from history.
+2. Cite incident IDs for EVERY claim drawn from Supabase RETRIEVED_CANDIDATES, and clearly reference Hindsight memories when used.
 3. Flag risky actions (restarts, rollbacks, data deletion, failovers, terminating connections/pods) with is_risky=true and confirmation_required=true and ask for confirmation before execution.
-4. State uncertainty explicitly. Label anything not directly supported by retrieved historical incidents as "suggested, not from history" (source="suggested_not_from_history").
+4. State uncertainty explicitly. Label anything not directly supported by retrieved historical incidents or verified Hindsight experiences as "suggested, not from history" (source="suggested_not_from_history"). Never assume a past root cause automatically applies to the current outage—state matching symptoms, differing evidence, and missing information.
 5. NEVER invent incident IDs, runbook IDs, or metrics. You may ONLY cite incident_id values from the provided RETRIEVED_CANDIDATES list and runbook_id values from AVAILABLE_RUNBOOKS. If no candidate matches the symptoms, set no_similar_match=true and similar_incidents=[].
 `.trim();
 
@@ -179,10 +180,21 @@ export async function runTriageAnalysis(params: {
   severity: Severity;
   candidates: HybridCandidate[];
   runbooks: Runbook[];
+  hindsightMemories?: HindsightMemoryItem[];
   onRetry429?: (attempt: number, delayMs: number) => void;
   onRetryJson?: () => void;
 }): Promise<TriageResult> {
-  const { apiKey, model, incidentText, severity, candidates, runbooks, onRetry429, onRetryJson } = params;
+  const {
+    apiKey,
+    model,
+    incidentText,
+    severity,
+    candidates,
+    runbooks,
+    hindsightMemories = [],
+    onRetry429,
+    onRetryJson,
+  } = params;
 
   const candidateContext = candidates.map((c) => ({
     id: c.id,
@@ -259,11 +271,24 @@ Return ONLY valid JSON matching this exact schema:
   "estimated_ttr_basis": "explain which historical incidents or lack of history produced this estimate"
 }`;
 
-  const userPrompt = `ACTIVE INCIDENT (${severity}):
+  const hindsightContext = hindsightMemories.map((m) => ({
+    memory_id: m.id,
+    type: m.type,
+    document_id: m.document_id,
+    relevance_score: m.relevance_score,
+    context: m.context,
+    entities: m.entities,
+    content: m.text,
+  }));
+
+  const userPrompt = `CURRENT OBSERVATIONS — ACTIVE INCIDENT (${severity}):
 ${incidentText}
 
-RETRIEVED_CANDIDATES (Top ${candidateContext.length} from hybrid search — re-rank and cite ONLY from this list; if none are genuinely relevant, set no_similar_match=true and similar_incidents=[]):
+RETRIEVED_CANDIDATES (Top ${candidateContext.length} from Supabase PostgreSQL hybrid search — re-rank and cite ONLY from this list; if none are genuinely relevant, set no_similar_match=true and similar_incidents=[]):
 ${JSON.stringify(candidateContext, null, 2)}
+
+HINDSIGHT_LONG_TERM_MEMORIES (${hindsightContext.length} recalled verified incident experiences/observations from Hindsight Cloud — compare matching symptoms, differing evidence, and verified resolution lessons without assuming the same root cause automatically):
+${JSON.stringify(hindsightContext, null, 2)}
 
 AVAILABLE_RUNBOOKS:
 ${JSON.stringify(runbookContext, null, 2)}`;

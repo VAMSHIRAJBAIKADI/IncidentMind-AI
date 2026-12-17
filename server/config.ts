@@ -8,6 +8,9 @@ export function getServerConfig() {
   const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
   const supabaseSecretKey = (process.env.SUPABASE_SECRET_KEY || '').trim();
   const supabasePublishableKey = (process.env.SUPABASE_PUBLISHABLE_KEY || '').trim();
+  const hindsightBaseUrl = (process.env.HINDSIGHT_BASE_URL || 'https://api.hindsight.ai').trim() || 'https://api.hindsight.ai';
+  const hindsightApiKey = (process.env.HINDSIGHT_API_KEY || '').trim();
+  const hindsightBankId = (process.env.HINDSIGHT_BANK_ID || '').trim();
 
   return {
     groqApiKey,
@@ -16,6 +19,10 @@ export function getServerConfig() {
     supabaseSecretKey,
     supabasePublishableKey,
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+    hindsightBaseUrl,
+    hindsightApiKey,
+    hindsightBankId,
+    hindsightConfigured: Boolean(hindsightBaseUrl && hindsightApiKey && hindsightBankId),
   };
 }
 
