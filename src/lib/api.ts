@@ -326,6 +326,12 @@ export async function updateRunbook(id: string, patch: Partial<Runbook>): Promis
   return data.runbook;
 }
 
+export async function fetchOutcomes(): Promise<Outcome[]> {
+  const res = await fetch('/api/outcomes');
+  const data = await handleJsonResponse<{ outcomes: Outcome[] }>(res);
+  return data.outcomes;
+}
+
 export async function recordOutcome(input: {
   incident_id?: string | null;
   suggestion_id: string;
